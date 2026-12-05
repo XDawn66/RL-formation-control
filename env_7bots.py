@@ -4,6 +4,8 @@ import pygame
 import numpy as np
 import Formation_control_A as base
 import random
+import csv
+import os
 
 class FormationEnv(gym.Env):
     def __init__(self, screen):
@@ -16,12 +18,12 @@ class FormationEnv(gym.Env):
         self.num_of_bots = 7
 
         self.max_robots = 20
-        self.robot_feature_dim = 4
+        self.robot_feature_dim = 10
         
         # self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2* self.num_of_bots,), dtype=np.float32)
         # self.observation_space = spaces.Box(low=-1.0, high=1.0, shape=(48,), dtype=np.float32)
 
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2 + 2 * self.num_of_bots,), dtype=np.float32)
         self.observation_space = spaces.Box(
             low=-np.inf,
             high=np.inf,
@@ -32,7 +34,6 @@ class FormationEnv(gym.Env):
         self.FORMATION_VELOCITY = np.array([40, 20])
         # try to make a triangle
         self.FORMATION_OFFSET = np.array([[0, 50], [25, 75], [75,75], [100,60], [100,40], [25,0], [75,0]])
-
         # adjacency matrix for a directed graph
         # self.A = np.array([
         #     [0, 1, 0],
@@ -41,7 +42,7 @@ class FormationEnv(gym.Env):
         #   [1, 0, 0]
         # ])
         
-        # [a, b, c, d, e, f, g] where a,b,c,d,e,f,g are the robots and the value is 1 if they are neighbors
+        # [a, b, c, d, e] where a,b,c,d,e are the robots and the value is 1 if they are neighbors
         self.A = np.array([
             [0, 1, 0, 0, 0, 0, 1], # A
             [1, 0, 1, 0, 0, 0, 0], # B
@@ -112,10 +113,7 @@ class FormationEnv(gym.Env):
         #     [-g₁, -g₂,  0,    0   ],
         #     [ 0,    0,  -g₁, -g₂ ]
         # ]
-        # self.Gamma_1 = [
-        #     [-50.0, -30.0,  0.0,  0.0], #gain control feedback for x-driection
-        #     [  0.0,  0.0, -50.0, -30.0] #gain control feedback for y-driection
-        # ]
+
         self.Gamma_1 = None
         # shape (2×4), controls x and y
 
@@ -129,10 +127,9 @@ class FormationEnv(gym.Env):
         self.prev_target_dist = None
         
         # for improvement bonus
-        self.prev_formation_error = None
-        self.prev_tracking_error = None
+        self.prev_lateral_offset = np.zeros(self.num_of_bots)
 
-        self.formation_error = 999.0
+        self.formation_error = 999
         self.tracking_error = None
         self.control_effort = None
         
@@ -144,41 +141,94 @@ class FormationEnv(gym.Env):
         self.divergence_patience = 200   # 200 steps = 1 simulated second at dt=0.005
         self.divergence_margin = 0.32    # must be 20% worse than best error
         self.warmup_steps = 200          # do not terminate immediately after reset
-        self.max_episode_steps = 6000
+        self.max_episode_steps = 30000
 
-        # local stable test
-        # eigvals = np.linalg.eigvals(self.L)
-        # lambda_ = 1.5
-        # A_cl = self.A0 + lambda_ * self.B0 @ self.Gamma_1
-        # np.linalg.eigvals(A_cl)
-        
-        # print("Eigenvalues of A_cl:", np.linalg.eigvals(A_cl))
+
+        # for logging
         self.gamma_history = []
         self.formation_error_history = []
+
+        # for stable formation bonus
         self.stable_steps = 0
 
-          # for avoidance mode
+        # for avoidance mode
         self.safe_distance = 30.0  # safe distance for avoidance mode
         self.robot_radius = 5.0  # radius of the robot for avoidance mode
         self.sensing_radius = 500.0
-        self.avoidance_distance = 100.0
 
         self.obstacle_spawned = False
         self.obstacles = []
-        self.obstacles_radius = 15.0
+        self.obstacles_radius = 40
 
         self.obstacle_spawn_count = 0
         self.max_obstacle_spawns = 10
 
         self.last_obstacle_spawn_step = -999999
-        self.obstacle_spawn_cooldown = 12000
+        self.obstacle_spawn_cooldown = 15000
 
-        self.FORMATION_READY_THRESHOLD = 0.08
-        self.OBSTACLE_SPAWN_DISTANCE = 1200.0
+        self.FORMATION_READY_THRESHOLD = 0.05
+        self.OBSTACLE_SPAWN_DISTANCE = 1500.0
 
-        self.current_wall_dir = None
-        self.current_wall_angle = None
-        self.current_wall_half_length = None
+
+        self.avoidance_distance = 250.0
+        self.early_avoidance_distance = 350.0 
+        
+        self.robot_avoidance_distance = 60.0
+
+        self.robot_sensing_radius = 150.0
+
+        self.nearest_robot_dist = np.full(self.num_of_bots,self.robot_sensing_radius)
+
+        self.nearest_obstacle_dist = np.full(
+            self.num_of_bots,
+            self.sensing_radius
+        )
+
+        # fixed obstacle parameters
+        self.fixed_obstacle_radius = 80.0
+        self.fixed_obstacle_offset = 700.0
+
+        self.formation_stable_steps = 0
+        self.required_stable_steps = 400
+
+        self.log_file = "dodge_log.csv"
+
+        # if not os.path.exists(self.log_file):
+        #     with open(self.log_file, "w", newline="") as f:
+        #         writer = csv.writer(f)
+        #         writer.writerow([
+        #             "episode",
+        #             "robot_id",
+        #             "obs_dist",
+        #             "lateral_avoid",
+        #             "u_avoid_x",
+        #             "u_avoid_y"
+        #         ])
+
+        self.episode_count = 0
+        self.dodge_started = np.zeros(self.num_of_bots, dtype=bool)
+        self.dodge_start_dist = np.full(self.num_of_bots, np.nan)
+
+        self.episode_count = 0
+        self.log_file = "dodge_log.csv"
+
+        self.detail_log_file = "avoid_detail.csv"
+
+        # if not os.path.exists(self.detail_log_file):
+        #     with open(self.detail_log_file, "w", newline="") as f:
+        #         writer = csv.writer(f)
+        #         writer.writerow([
+        #             "episode",
+        #             "robot_id",
+        #             "obs_dist",
+        #             "avoid_lat",
+        #             "formation_lat",
+        #             "track_lat",
+        #             "total_lat"
+        #         ])
+
+        self.prev_obs_dist = np.full(self.num_of_bots, np.inf)
+
 
     def step(self, actions):
 
@@ -192,6 +242,15 @@ class FormationEnv(gym.Env):
         robot_velocities = np.array([r.state[[1, 3]] for r in self.robots])
         center_vel = np.mean(robot_velocities, axis=0)
 
+            
+        self.desired_states = np.array([
+        [self.formation_anchor[0] + offset[0], self.FORMATION_VELOCITY[0], self.formation_anchor[1] + offset[1], self.FORMATION_VELOCITY[1]]
+            for offset in self.FORMATION_OFFSET
+        ])
+
+        raw_g1, raw_g2 = actions[:2]
+        avoid_actions = actions[2:].reshape(self.num_of_bots,2)
+        
         Kp_track = 0.3
         Kd_track = 0.5
 
@@ -203,11 +262,14 @@ class FormationEnv(gym.Env):
         for i in range(self.num_of_bots):
             # it will be [dx,dy] from [dx1, dy1, dx2, dy2, dx3, dy3]
             # self.robots[i].action = actions[2*i : 2*i+2]
-            self.robots[i].action = actions
+            # self.robots[i].action = actions
+
+            # each robot stores avoid_x, avoid_y 
+            self.robots[i].action = avoid_actions[i]
         # print(f"Robot actions:")
         # print(actions.reshape(3, 2))
 
-        raw_g1, raw_g2 = actions
+
 
         g1 = 1.0 * (raw_g1 + 1.0) / 2.0
         g2 = 1.0 * (raw_g2 + 1.0) / 2.0
@@ -218,25 +280,17 @@ class FormationEnv(gym.Env):
             [ 0.0,  0.0, -g1, -g2] #gain control feedback for y-driection
         ])
 
-        
-        # self.Gamma_1 = np.array([
-        #     [-0.043, -0.0158,  0.0,  0.0], #gain control feedback for x-driection
-        #     [ 0.0,  0.0, -0.043, -0.0158] #gain control feedback for y-driection
-        # ])
-
         self.Gamma = np.kron(np.eye(self.num_of_bots), self.Gamma_1)  # shape (6×12)
 
-         # Phase 1: let every robot run Rule 1 / Rule 2
-        for i in range(self.num_of_bots):
-            self.desired_states[i] = self.calculate_avoidance_subgoal(i)
+        normal_desired_states = np.array([
+        [
+            self.formation_anchor[0] + offset[0],
+            self.FORMATION_VELOCITY[0],
+            self.formation_anchor[1] + offset[1],
+            self.FORMATION_VELOCITY[1]
+        ] for offset in self.FORMATION_OFFSET])
 
-        # Phase 2: after everyone has chosen, fix tiny 1-robot groups
-        self.rebalance_avoidance_groups()
-
-        # Phase 3: recompute avoidance subgoals if any side changed
-        for i in range(self.num_of_bots):
-            if self.robots[i].mode == 1:
-                self.desired_states[i] = self.calculate_avoidance_subgoal(i)
+        self.desired_states = normal_desired_states.copy()
 
         error = np.array([r.state for r in self.robots]).flatten() - self.desired_states.flatten()
 
@@ -246,7 +300,9 @@ class FormationEnv(gym.Env):
 
         r = np.clip(r, -10.0, 10.0)
 
-        
+        #print(f"self.Gamma_1: {self.Gamma_1}")
+
+
     # =========================================
     # SPAWN OBSTACLE AFTER FORMATION CONVERGES
     # =========================================
@@ -256,91 +312,195 @@ class FormationEnv(gym.Env):
             >= self.obstacle_spawn_cooldown
         )
 
+        if self.formation_error < self.FORMATION_READY_THRESHOLD:
+            self.formation_stable_steps += 1
+        else:
+            self.formation_stable_steps = 0
+
         if (
-            self.formation_error < self.FORMATION_READY_THRESHOLD
+            self.formation_stable_steps >= self.required_stable_steps
             and can_spawn_again
             and self.obstacle_spawn_count < self.max_obstacle_spawns
         ):
-            self.spawn_test_wall()
-        
+            self.spawn_fixed_obstacle()
+
+            self.formation_stable_steps = 0
+                
         for i, robot in enumerate(self.robots):
-                r_i = r[2*i:2*i+2].copy()
-    
-                if robot.mode == 1:
-    
-                    # Keep some formation coupling
-                    # r_i *= 0.25
-                    r_i *= 0.05
-    
-                    pos = robot.state[[0, 2]]
-                    vel = robot.state[[1, 3]]
-    
-                    desired_pos = self.desired_states[i][[0, 2]]
-    
-                    # During avoidance, don't demand [40,20] immediately.
-                    # Let position control generate the maneuver.
-                    desired_vel = 0.4 * self.FORMATION_VELOCITY
-    
-                    Kp_avoid = 2.0
-                    Kd_avoid = 1.3
-    
-                    u_subgoal = (
-                        Kp_avoid * (desired_pos - pos)
-                        + Kd_avoid * (desired_vel - vel)
-                    )
-    
-                    # speed reugaltion
-                    travel_dir = (
-                        self.FORMATION_VELOCITY.astype(float)
-                        / np.linalg.norm(self.FORMATION_VELOCITY)
-                    )
-    
-                    forward_speed = np.dot(vel, travel_dir)
-    
-                    desired_forward_speed = np.dot(
-                        desired_vel,
-                        travel_dir
-                    )
-    
-                    forward_acc = np.dot(
-                        u_subgoal,
-                        travel_dir
-                    )
-    
-                    # Already too fast:
-                    # don't allow positive acceleration along travel direction
-                    if (
-                        forward_speed > desired_forward_speed
-                        and forward_acc > 0
-                    ):
-                        u_subgoal -= forward_acc * travel_dir
-    
-                    # Give avoidance real authority
-                    u_subgoal = np.clip(
-                        u_subgoal,
-                        -10.0,
-                        10.0
-                    )
-    
-                    consensus_raw = r_i.copy()
-    
-                    r_i += u_subgoal
-    
-                    # only tiny global tracking while avoiding
-                    r_i += 0.05 * u_track
-    
-                else:
-                    r_i += u_track
+            r_i = r[2*i:2*i+2].copy()
 
-                r_i = np.clip(
-                    r_i,
-                    -10.0,
-                    10.0
-                )
+            AVOID_SCALE = 7.0
 
-                dq = self.A0 @ robot.state.reshape(4, 1) + self.B0 @ r_i.reshape(2, 1)
-                robot.state += dq.flatten() * self.dt
-            # print(f"dq for robot {i}: {dq.flatten() * self.dt}")
+            formation_scale = 1.0
+            tracking_scale = 1.0
+
+            u_avoid = np.zeros(2)
+
+            obstacle_close = self.nearest_obstacle_dist[i] < self.avoidance_distance
+
+            if obstacle_close:
+                formation_scale = 0.1
+                tracking_scale = 0.1
+                u_avoid = AVOID_SCALE * avoid_actions[i]
+            
+            elif self.nearest_obstacle_dist[i] < 295.0:
+                formation_scale = 0.6
+                tracking_scale = 0.6
+                u_avoid = np.zeros(2)
+            else:
+                formation_scale = 1
+                tracking_scale = 1
+
+            #deBUG
+            # travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+            # lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
+
+            # avoid_lat = np.dot(u_avoid, lateral_dir)
+            # formation_lat = np.dot(formation_scale * r[2*i:2*i+2], lateral_dir)
+            # track_lat = np.dot(u_track, lateral_dir)
+
+            # total_before_clip = (
+            #     formation_scale * r[2*i:2*i+2]
+            #     + u_avoid
+            #     + u_track
+            # )
+
+            # total_lat = np.dot(total_before_clip, lateral_dir)
+
+            # if obstacle_close:
+            #     with open("avoid_detail.csv", "a", newline="") as f:
+            #         writer = csv.writer(f)
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             self.nearest_obstacle_dist[i],
+            #             avoid_lat,
+            #             formation_lat,
+            #             track_lat,
+            #             total_lat
+            #         ])
+
+
+
+            # if obstacle_close:
+            #     formation_scale = 0.2
+            # elif robot_close:
+            #     formation_scale = 0.5
+
+            r_i = formation_scale * r[2*i:2*i+2].copy()
+            r_i += u_avoid
+            r_i += tracking_scale * u_track
+
+            # # avoidance control
+            # r_i += u_avoid
+
+            # # tracking control
+            # r_i += u_track
+
+            # final actuator limit
+            r_i_before_clip = r_i.copy()
+            r_i = np.clip(r_i, -10.0, 10.0)
+
+            dq = (
+                self.A0 @ robot.state.reshape(4, 1)
+                + self.B0 @ r_i.reshape(2, 1)
+            )
+
+            robot.state += dq.flatten() * self.dt
+                    # print(f"dq for robot {i}: {dq.flatten() * self.dt}")
+            
+            # print(
+            #     f"robot {i}: "
+            #     f"formation={r[2*i:2*i+2]}, "
+            #     f"track={u_track}, "
+            #     f"avoid={u_avoid}, "
+            #     f"obs_dist={self.nearest_obstacle_dist[i]}, "
+            #     f"robot_dist={self.nearest_robot_dist[i]},"
+            #     f"before_clip={r_i_before_clip}, "
+            #     f"after_clip={r_i}, "
+            # )
+
+            obs_dist = self.nearest_obstacle_dist[i]
+            travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+            lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
+
+            lateral_avoid = abs(np.dot(u_avoid, lateral_dir))
+
+            if obs_dist >= self.avoidance_distance:
+                self.dodge_started[i] = False
+
+            if lateral_avoid > 1.0 and not self.dodge_started[i]:
+                self.dodge_started[i] = True
+                self.dodge_start_dist[i] = obs_dist
+
+            #     with open(self.log_file, "a", newline="") as f:
+            #         writer = csv.writer(f)
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             obs_dist,
+            #             lateral_avoid,
+            #             u_avoid[0],
+            #             u_avoid[1]
+            #         ])
+
+            # approaching = obs_dist < self.prev_obs_dist[i]
+
+            # if 75.0 <= obs_dist <= self.avoidance_distance and approaching:
+
+            #     travel_dir = (
+            #         self.FORMATION_VELOCITY
+            #         / np.linalg.norm(self.FORMATION_VELOCITY)
+            #     )
+            #     lateral_dir = np.array([
+            #         -travel_dir[1],
+            #         travel_dir[0]
+            #     ])
+
+            #     avoid_lat = np.dot(u_avoid, lateral_dir)
+
+            #     formation_control = (
+            #         formation_scale * r[2*i:2*i+2]
+            #     )
+            #     formation_lat = np.dot(
+            #         formation_control,
+            #         lateral_dir
+            #     )
+
+            #     track_lat = np.dot(
+            #         u_track,
+            #         lateral_dir
+            #     )
+
+            #     total_control = (
+            #         formation_control
+            #         + u_avoid
+            #         + u_track
+            #     )
+
+            #     total_lat = np.dot(
+            #         total_control,
+            #         lateral_dir
+            #     )
+
+            #     with open(
+            #         "approach_detail.csv",
+            #         "a",
+            #         newline=""
+            #     ) as f:
+
+            #         writer = csv.writer(f)
+
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             obs_dist,
+            #             avoid_lat,
+            #             formation_lat,
+            #             track_lat,
+            #             total_lat
+            #         ])
+            #         self.prev_obs_dist[i] = obs_dist
 
         # r_i += FORMATION_VELOCITY
         # dq = A0 @ self.state.reshape(4, 1) + B0 @ r_i.reshape(2, 1)
@@ -355,35 +515,29 @@ class FormationEnv(gym.Env):
         self.last_action = actions
 
 
-        self.desired_states = np.array([
-        [self.formation_anchor[0] + offset[0], self.FORMATION_VELOCITY[0], self.formation_anchor[1] + offset[1], self.FORMATION_VELOCITY[1]]
-            for offset in self.FORMATION_OFFSET
-        ])
+        # self.desired_states = np.array([
+        # [self.formation_anchor[0] + offset[0], self.FORMATION_VELOCITY[0], self.formation_anchor[1] + offset[1], self.FORMATION_VELOCITY[1]]
+        #     for offset in self.FORMATION_OFFSET
+        # ])
 
-        old_states = np.array([r.state.copy() for r in self.robots])
-        new_states = []
 
-        # uniform control for direct rl control
-        # for i in range(self.num_of_bots):
-        #     Max_ACC = 10.0
-        #     u_i = actions[2*i:2*i+2] * Max_ACC
-        #     dq = self.A0 @ old_states[i].reshape(4, 1) + self.B0 @ u_i.reshape(2, 1)
-        #     next_state = old_states[i] + dq.flatten() * self.dt
-        #     self.robots[i].state = next_state
-        #     new_states.append(next_state)
-
-        # self.robots = new_states
-        done = False
-        # formation_error = np.linalg.norm(self.L1 @ error)
-        # done = formation_error < threshold
-        # calling get reward to any individual is fine since they have all info about others
         reward = self.get_reward()
+
+        raw_reward = reward
+
         reward = float(np.clip(reward, -10.0, 10.0))
+
+        # print(
+        #     f"collisions={self.collision_penalty}, "
+        #     f"raw_reward={raw_reward:.2f}, "
+        #     f"final_reward={reward:.2f}"
+        # )
 
         self.gamma_history.append([g1, g2])
         self.formation_error_history.append(self.formation_error)  
 
         failure = False
+
 
         if self.current_step > self.warmup_steps:
 
@@ -410,6 +564,17 @@ class FormationEnv(gym.Env):
 
         #terminated = failure
         terminated = False
+        
+        # if self.collision_penalty > 3:
+        #     terminated = True
+        #     reward = -10.0
+
+        if self.robot_collision_penalty > 0:
+            # terminated = True
+            reward = -10.0
+
+        if reward < -100.0:
+            terminated = True
         truncated = self.current_step >= self.max_episode_steps
 
         if failure:
@@ -421,90 +586,6 @@ class FormationEnv(gym.Env):
             "divergence_counter": self.divergence_counter,
             "failure": failure,
         }
-
-        if self.current_step % 1000 == 0:
-            print(
-                "step:", self.current_step,
-                "raw action:", actions,
-                "g1:", g1,
-                "g2:", g2
-            )
-            print("formation_error", self.formation_error, "tracking_error", self.tracking_error)
-
-        if self.current_step % 1000 == 0:
-            print("================================")
-            print("step:", self.current_step)
-
-            print(
-                "center-anchor distance:",
-                np.linalg.norm(
-                    self.robot_center - np.mean(
-                        np.array([s[[0, 2]] for s in self.desired_states]),
-                        axis=0
-                    )
-                )
-            )
-
-            desired_positions = np.array([
-                s[[0, 2]]
-                for s in self.desired_states
-            ])
-
-            desired_center = np.mean(
-                desired_positions,
-                axis=0
-            )
-
-            center_tracking_error = np.linalg.norm(
-                self.robot_center - desired_center
-            )
-
-            print(
-                "u_track magnitude:",
-                np.linalg.norm(u_track)
-            )
-
-            print(
-                "consensus magnitude:",
-                np.linalg.norm(r)
-            )
-
-            print(
-                "formation error:",
-                self.formation_error
-            )
-
-            print(
-                "tracking error:",
-                self.tracking_error
-            )
-
-            print("g1:", g1, "g2:", g2)
-
-        if self.current_step % 1000 == 0:
-
-            print("Individual position errors:")
-
-            for i, robot in enumerate(self.robots):
-                pos = robot.state[[0, 2]]
-                desired_pos = self.desired_states[i][[0, 2]]
-
-                print(
-                    i,
-                    np.linalg.norm(pos - desired_pos)
-                )
-
-            print(
-                "desired-center tracking:",
-                center_tracking_error
-            )
-
-            print(
-                "consensus effort:",
-                np.linalg.norm(r)
-            )
-
-                    
 
         return obs, reward, terminated, truncated, info
     
@@ -526,7 +607,7 @@ class FormationEnv(gym.Env):
 
         self.formation_error = np.linalg.norm(self.L1 @ error) /1000.0
         self.tracking_error = np.linalg.norm(error) / 1000.0
-        self.control_effort = np.linalg.norm(self.last_action) / 10.0 
+        self.control_effort = np.mean(np.square(self.last_action))
 
 
         # self.prev_target_dist = dist_to_target
@@ -536,22 +617,11 @@ class FormationEnv(gym.Env):
 
         
         base_reward = (-w1 * (self.formation_error)**2  - w2 * (self.tracking_error)**2 - w3 * (self.control_effort)**2)    
-        
-        tracking_improve = 0.0
- 
-        self.prev_formation_error = self.formation_error
-        self.prev_tracking_error = self.tracking_error
-        # current_error = formation_error + tracking_error
-
-        # stable_bonus = 0.0
-        # if self.formation_error < 0.2:
-        #     stable_bonus += 0.5
-        # if self.tracking_error < 0.5:
-        #     stable_bonus += 0.2
-
+         
         stable_bonus = np.exp(-4 * self.formation_error)
 
         pos_errors = []
+
         for i, r in enumerate(self.robots):
             pos_i = r.state[[0, 2]]
             desired_i = self.desired_states[i][[0, 2]]
@@ -574,32 +644,80 @@ class FormationEnv(gym.Env):
         else:
             self.stable_steps = 0
 
-        stay_bonus = (
-    self.stable_steps / 500.0
-        ) * max(0.0, 1.0 - self.formation_error)
+        stay_bonus = (self.stable_steps / 500.0) * max(0.0, 1.0 - self.formation_error)
 
         reward += min(stay_bonus, 1.0)
 
         reward += stay_bonus
-        # self.prev_error = current_error
-        # reward = formation_reward + tracking_reward - w3 * (control_effort)**2
 
-        # print("error",formation_error, control_effort)
-        # print("tuned error",w1 * formation_error**2, w2 * tracking_error**2, w3 * control_effort**2)
-        # print("base reward", base_reward)
-        # print("tracking_error" , tracking_error**2)
-        # print("  ", reward)
-        # print("spread penalty: ", spread_penalty)
-        # print("worst bot penalty: ", worst_bot_penalty)
-        # # print("Formation error ", formation_error**2)
-        #print("Worst robot error ", 2.0 * worst_robot_error**2)
-        #print("Average robot error ", 0.5 * avg_robot_error**2)
+        self.collision_penalty = 0.0
+        self.robot_collision_penalty = 0.0
+        self.near_obstacle_penalty = 0.0
 
-        # print("tracking reward ", tracking_improve)
-        # print("formation reward: ", formation_improve)
-        # print("================================")
-        # reward = base_reward
-        
+        collision_distance = self.robot_radius + self.obstacles_radius
+
+        # reward for robot to objects
+        # direction of formation travel
+        travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+        lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
+
+        k_lat = 0.06
+
+        # reward for robot to obstacles
+        for i, robot in enumerate(self.robots):
+            robot_pos = robot.state[[0, 2]]
+
+            if len(self.obstacles) > 0:
+                obstacle_array = np.asarray(self.obstacles, dtype=float)
+
+                distances = np.linalg.norm(
+                    obstacle_array - robot_pos,
+                    axis=1
+                )
+
+                nearest_idx = np.argmin(distances)
+                min_dist = distances[nearest_idx]
+
+                nearest_obstacle_pos = obstacle_array[nearest_idx]
+
+                # collision / near obstacle penalty
+                if min_dist < collision_distance:
+                    self.collision_penalty += 1.0
+
+                elif min_dist < self.safe_distance:
+                    self.near_obstacle_penalty += (
+                        self.safe_distance - min_dist
+                    ) / self.safe_distance
+
+                # lateral avoidance progress
+                if min_dist < self.avoidance_distance:
+
+                    rel_obs = nearest_obstacle_pos - robot_pos
+
+                    lateral_offset = abs(
+                        np.dot(rel_obs, lateral_dir)
+                    )
+
+                    lateral_progress = (
+                        lateral_offset
+                        - self.prev_lateral_offset[i]
+                    )
+
+                    reward += k_lat * lateral_progress
+
+                    self.prev_lateral_offset[i] = lateral_offset
+
+                else:
+                    self.prev_lateral_offset[i] = 0.0
+
+      
+
+        reward -= 10.0 * self.collision_penalty
+        # reward -= 5.0 * self.robot_collision_penalty
+        reward -= 2.0 * self.near_obstacle_penalty
+
+        # add reward for commiting to one side
+    
         return reward
     
     def reset(self, seed = None, options = None):
@@ -609,12 +727,12 @@ class FormationEnv(gym.Env):
         self.best_convergence_error = np.inf
         self.divergence_counter = 0
 
-        self.prev_formation_error = None
-        self.prev_tracking_error = None
+        self.prev_lateral_offset[:] = 0.0
 
-        
+
         self.obstacles = []
         self.obstacle_spawned = False
+        
 
         for i in range(self.num_of_bots):
             # robot = base.Robot(i, (np.random.uniform(10, self.WIDTH - 100),   # random x within (10, 100)
@@ -636,15 +754,19 @@ class FormationEnv(gym.Env):
         self.target = np.array([1040, 640]) 
         obs = self._get_observation()
         info = {}
+
+        # DEBUG
+        self.episode_count += 1
+
+        self.dodge_started[:] = False
+        self.dodge_start_dist[:] = np.nan
+
+        # self.prev_obs_dist[:] = np.inf
+
         return obs, info
 
     def _get_observation(self):
-        
-        self.desired_states = np.array([
-        [self.formation_anchor[0] + offset[0], self.FORMATION_VELOCITY[0], self.formation_anchor[1] + offset[1], self.FORMATION_VELOCITY[1]]
-            for offset in self.FORMATION_OFFSET
-        ])
-        
+    
         
         obs = np.zeros(
             (self.max_robots, self.robot_feature_dim),
@@ -652,8 +774,68 @@ class FormationEnv(gym.Env):
         )
 
         for i in range(self.num_of_bots):
+            if self.desired_states is None:
+                continue
             own_state = self.robots[i].state
             own_error = own_state - self.desired_states[i]
+
+            own_pos = own_state[[0, 2]]
+
+
+            # -------------------------
+            # sensing initialization
+            # -------------------------
+
+            rel_obs = np.array([0.0, 0.0])
+            dist_obs = self.sensing_radius
+
+            rel_robot = np.array([0.0, 0.0])
+            dist_robot = self.robot_sensing_radius
+
+            # -------------------------
+            # nearest robot sensing
+            # -------------------------
+
+            for j in range(self.num_of_bots):
+
+                if j == i:
+                    continue
+
+                other_pos = self.robots[j].state[[0, 2]]
+                d = np.linalg.norm(other_pos - own_pos)
+
+                if d < dist_robot:
+                    dist_robot = d
+                    rel_robot = other_pos - own_pos
+            
+            # -------------------------
+            # nearest obstacle sensing
+            # -------------------------
+
+            if len(self.obstacles) > 0:
+
+                obstacle_array = np.asarray(
+                    self.obstacles,
+                    dtype=float
+                )
+
+                distances = np.linalg.norm(
+                    obstacle_array - own_pos,
+                    axis=1
+                )
+
+                nearest_idx = np.argmin(distances)
+                nearest_dist = distances[nearest_idx]
+
+                if nearest_dist <= self.sensing_radius:
+
+                    nearest_obstacle = obstacle_array[nearest_idx]
+
+                    rel_obs = nearest_obstacle - own_pos
+                    dist_obs = nearest_dist
+
+            self.nearest_robot_dist[i] = dist_robot
+            self.nearest_obstacle_dist[i] = dist_obs
 
             x_normalize = 100.0
             y_normalize = 50.0
@@ -662,19 +844,18 @@ class FormationEnv(gym.Env):
             own_error[0] / x_normalize,  # x position error
             own_error[1] / y_normalize,   # x velocity error
             own_error[2] / x_normalize,  # y position error
-            own_error[3] / y_normalize    # y velocity error
-            ], dtype=np.float32)
-            # if len(neighbor_info) > 0:
-            #     neighbor_info = np.concatenate(neighbor_info)
-            # else:
-            #     neighbor_info = np.zeros(4 * len(self.robots[i].neighbor_indexs))  # No neighbors, so fill with zeros
+            own_error[3] / y_normalize,    # y velocity error
             
-            # robot_obs = np.concatenate([own_state, own_error, neighbor_info])
+            # serve as lidar for obstcal observation
+            rel_obs[0] / self.sensing_radius,
+            rel_obs[1] / self.sensing_radius,
+            dist_obs / self.sensing_radius,
 
-            # obs.append(robot_token)
+            rel_robot[0] / self.robot_sensing_radius,
+            rel_robot[1] / self.robot_sensing_radius,
+            dist_robot / self.robot_sensing_radius
+            ], dtype=np.float32)
 
-        # obs = np.concatenate(obs).astype(np.float32)
-        # print("obs shape:", obs.shape)
         return obs
     
     def render(self, camera_x=0.0, camera_y=0.0):
@@ -682,7 +863,6 @@ class FormationEnv(gym.Env):
             r.draw(self.screen, camera_x, camera_y)
 
         pygame.display.flip()
-        
     def close(self):
         pygame.quit()
 
@@ -755,412 +935,24 @@ class FormationEnv(gym.Env):
         self.obstacle_spawn_count += 1
         self.last_obstacle_spawn_step = self.current_step
 
-    def calculate_avoidance_subgoal(self, robot_idx):
-        robot = self.robots[robot_idx]
-        own_state = self.robots[robot_idx].state
-        own_pos = own_state[[0, 2]]
+    def spawn_fixed_obstacle(self):
 
-        nearest_obstacle = None
-        min_distance = float("inf")
-
-        # -----------------------------------
-        # Geometry of current wall
-        # -----------------------------------
-
-        wall_points = np.array(self.obstacles, dtype=float)
-
-        if len(wall_points) == 0:
-            self.robots[robot_idx].mode = 0
-            return self.desired_states[robot_idx]
-
-        if self.current_wall_dir is None:
-                for i, robot in enumerate(self.robots):
-                    robot.mode = 0
-                return self.desired_states[robot_idx]
-
-        wall_center = np.mean(wall_points, axis=0)
-
-        travel_dir = self.FORMATION_VELOCITY.astype(float)
-        travel_dir /= np.linalg.norm(travel_dir)
-
-        # wall runs perpendicular to travel
-        wall_dir = self.current_wall_dir
-
-        # project wall points onto wall direction
-        wall_projection = (
-            (wall_points - wall_center) @ wall_dir
+        travel_dir = (
+            self.FORMATION_VELOCITY.astype(float)
+            / np.linalg.norm(self.FORMATION_VELOCITY)
         )
 
-        end_1 = (
-            wall_center
-            + np.min(wall_projection) * wall_dir
+        obstacle_center = (
+            self.formation_anchor
+            + self.fixed_obstacle_offset * travel_dir
         )
 
-        end_2 = (
-            wall_center
-            + np.max(wall_projection) * wall_dir
-        )
-
-        margin = 140.0
-        forward_margin = 120.0
-
-        exit_1 = (
-            end_1
-            - margin * wall_dir
-            + forward_margin * travel_dir
-        )
-
-        exit_2 = (
-            end_2
-            + margin * wall_dir
-            + forward_margin * travel_dir
-        )
-
-        exit_1 = force_exit_forward(
-            exit_1,
-            wall_center,
-            travel_dir,
-            min_forward=150.0
-        )
-
-        exit_2 = force_exit_forward(
-            exit_2,
-            wall_center,
-            travel_dir,
-            min_forward=150.0
-        )
-
-        # Find nearest sensed obstacle
-        for obstacle in self.obstacles:
-            obs_pos = np.asarray(obstacle, dtype=float)
-
-            distance = np.linalg.norm(own_pos - obs_pos)
-
-            rel_pos = obs_pos - own_pos
-
-            # only consider obstacle points ahead
-            if np.dot(rel_pos, travel_dir) <= 0:
-                continue
-
-            if (
-                distance < min_distance
-                and distance < self.sensing_radius
-            ):
-                min_distance = distance
-                nearest_obstacle = obstacle
-
-            if nearest_obstacle is None:
-                robot.mode = 0
-                robot.avoid_side = None
-                return self.desired_states[robot_idx]
-
-            obs_pos = np.asarray(nearest_obstacle, dtype=float)
-            rel_pos = obs_pos - own_pos
-
-            if np.dot(rel_pos, travel_dir) <= 0:
-                continue
-
-            if distance < min_distance and distance < self.sensing_radius:
-                min_distance = distance
-                nearest_obstacle = obstacle
-
-
-
-        # -----------------------------------
-        # MODE SWITCHING / HYSTERESIS
-        # -----------------------------------
-
-        # No obstacle sensed at all
-        if nearest_obstacle is None:
-            robot.mode = 0
-            robot.avoid_side = None
-            return self.desired_states[robot_idx]
-
-        rel_pos = obs_pos - own_pos
-        dist = np.linalg.norm(rel_pos)
-
-        obs_dir = rel_pos / (dist + 1e-6)
-
-        robot_vel = own_state[[1, 3]]
-
-        closing_speed = np.dot(robot_vel, obs_dir)
-
-        base_trigger = 380.0
-        speed_gain = 15.0
-
-        trigger_distance = (
-            base_trigger
-            + speed_gain * max(closing_speed, 0.0)
-        )
-
-        if robot.mode == 0:
-            if min_distance < trigger_distance:
-                robot.mode = 1
-
-        elif robot.mode == 1:
-
-            # how far robot has traveled past the wall
-            wall_progress = np.dot(
-                own_pos - wall_center,
-                travel_dir
-            )
-
-            PASS_MARGIN = 160.0
-
-            # robot has cleared the wall -> stop avoidance
-            if wall_progress > PASS_MARGIN:
-                robot.mode = 0
-                robot.avoid_side = None
-                return self.desired_states[robot_idx]
-
-        if robot.mode == 0:
-            if min_distance < trigger_distance:
-                robot.mode = 1
-
-        
-       # -----------------------------------
-        # AVOIDANCE MODE
-        # -----------------------------------
-
-        wall_x_mean = np.mean([obs[0] for obs in self.obstacles])
-        wall_y_min = min(obs[1] for obs in self.obstacles)
-        wall_y_max = max(obs[1] for obs in self.obstacles)
-        wall_center_y = 0.5 * (wall_y_min + wall_y_max)
-
-      # Preserve existing side
-        if (
-            robot.mode == 1
-            and getattr(robot, "avoid_side", None) is not None
-        ):
-            chosen_side = robot.avoid_side
-        else:
-            chosen_side = None
-
-        cost_1 = np.linalg.norm(exit_1 - own_pos)
-        cost_2 = np.linalg.norm(exit_2 - own_pos)
-
-        own_side = -1.0 if cost_1 < cost_2 else 1.0
-
-        cost_difference = abs(cost_1 - cost_2)
-
-        GEOMETRY_THRESHOLD = 80.0
-
-        if cost_difference > GEOMETRY_THRESHOLD:
-            chosen_side = own_side
-
-        # -------------------------
-        # RULE 1
-        # ONLY if robot has no side yet
-        # -------------------------
-        if chosen_side is None:
-
-            candidate_neighbor = None
-            best_progress = -float("inf")
-
-            for neighbor_idx in robot.neighbor_indexs:
-
-                neighbor = self.robots[neighbor_idx]
-
-                if (
-                    neighbor.mode == 1
-                    and getattr(neighbor, "avoid_side", None) is not None
-                ):
-
-                    neighbor_pos = neighbor.state[[0, 2]]
-
-                    rel_to_anchor = (
-                        neighbor_pos - self.formation_anchor
-                    )
-
-                    progress = np.dot(
-                        rel_to_anchor,
-                        travel_dir
-                    )
-
-                    if progress > best_progress:
-                        best_progress = progress
-                        candidate_neighbor = neighbor
-
-            if candidate_neighbor is not None:
-                chosen_side = candidate_neighbor.avoid_side
-
-
-        # -------------------------
-        # RULE 2: own geometry choice
-        # only if Rule 1 gave no direction
-        # -------------------------
-        if chosen_side is None:
-
-            exit_1 = (
-                end_1
-                - margin * wall_dir
-                + forward_margin * travel_dir
-            )
-
-            exit_2 = (
-                end_2
-                + margin * wall_dir
-                + forward_margin * travel_dir
-            )
-
-            exit_1 = force_exit_forward(
-                exit_1,
-                wall_center,
-                travel_dir,
-                min_forward=150.0
-            )
-
-            exit_2 = force_exit_forward(
-                exit_2,
-                wall_center,
-                travel_dir,
-                min_forward=150.0
-            )
-
-            # print(
-            #     "exit_1:", exit_1,
-            #     "exit_2:", exit_2
-            # )
-
-            cost_1 = np.linalg.norm(exit_1 - own_pos)
-            cost_2 = np.linalg.norm(exit_2 - own_pos)
-
-            if cost_1 < cost_2:
-                chosen_side = -1.0   # UP
-            else:
-                chosen_side = 1.0    # DOWN
-
-
-        robot.avoid_side = chosen_side
-
-
-        # -------------------------
-        # actual subgoal
-        # -------------------------
-        margin = 60.0
-
-        if robot.avoid_side < 0:
-            target_pos = exit_1
-        else:
-            target_pos = exit_2
-
-        subgoal = self.desired_states[robot_idx].copy()
-
-        subgoal[0] = target_pos[0]
-        subgoal[2] = target_pos[1]
-
-        side_dir = np.array([
-                    -travel_dir[1],
-                    travel_dir[0]
-                ])
-
-        return np.array([
-            subgoal[0],
-            0.0,             # important
-            subgoal[2],
-            0.0
-        ])
-    def rebalance_avoidance_groups(self):
-
-        active = [
-            i for i, r in enumerate(self.robots)
-            if r.mode == 1 and getattr(r, "avoid_side", None) is not None
+        self.obstacles = [
+            obstacle_center
         ]
 
-        if len(active) < 3:
-            return
+        self.obstacles_radius = self.fixed_obstacle_radius
 
-        side_neg = [
-            i for i in active
-            if self.robots[i].avoid_side < 0
-        ]
+        self.obstacle_spawn_count += 1
+        self.last_obstacle_spawn_step = self.current_step
 
-        side_pos = [
-            i for i in active
-            if self.robots[i].avoid_side > 0
-        ]
-
-        MIN_GROUP_SIZE = 2
-
-        # no actual split, so don't force one
-        if len(side_neg) == 0 or len(side_pos) == 0:
-            return
-
-        wall_points = np.asarray(self.obstacles, dtype=float)
-        if len(wall_points) == 0:
-            return
-
-        wall_center = np.mean(wall_points, axis=0)
-
-        travel_dir = self.FORMATION_VELOCITY.astype(float)
-        travel_dir /= np.linalg.norm(travel_dir)
-
-        wall_dir = self.current_wall_dir
-
-        wall_projection = (
-            wall_points - wall_center
-        ) @ wall_dir
-
-        end_1 = (
-            wall_center
-            + np.min(wall_projection) * wall_dir
-        )
-
-        end_2 = (
-            wall_center
-            + np.max(wall_projection) * wall_dir
-        )
-
-        margin = 140.0
-        forward_margin = 120.0
-
-        exit_1 = (
-            end_1
-            - margin * wall_dir
-            + forward_margin * travel_dir
-        )
-
-        exit_2 = (
-            end_2
-            + margin * wall_dir
-            + forward_margin * travel_dir
-        )
-
-        # Case: only one robot on -1 side
-        if len(side_neg) < MIN_GROUP_SIZE and len(side_pos) > MIN_GROUP_SIZE:
-
-            candidate = min(
-                side_pos,
-                key=lambda i: np.linalg.norm(
-                    self.robots[i].state[[0, 2]] - exit_1
-                )
-            )
-
-            self.robots[candidate].avoid_side = -1.0
-
-        # Case: only one robot on +1 side
-        elif len(side_pos) < MIN_GROUP_SIZE and len(side_neg) > MIN_GROUP_SIZE:
-
-            candidate = min(
-                side_neg,
-                key=lambda i: np.linalg.norm(
-                    self.robots[i].state[[0, 2]] - exit_2
-                )
-            )
-
-            self.robots[candidate].avoid_side = 1.0
-
-def force_exit_forward(exit_point, wall_center, travel_dir, min_forward=120.0):
-
-    forward_progress = np.dot(
-        exit_point - wall_center,
-        travel_dir
-    )
-
-    if forward_progress < min_forward:
-        exit_point = (
-            exit_point
-            + (min_forward - forward_progress) * travel_dir
-        )
-
-    return exit_point

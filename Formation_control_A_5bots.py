@@ -105,19 +105,51 @@ def run_sim():
     ##model = SAC.load("models/sac_gamma_5bots_tran_II/test_125k.zip",myenv, tensorboard_log="./sac_car_env/")
     #model = SAC.load("models/sac_gamma_5bots_III/test_250k.zip",myenv, tensorboard_log="./sac_car_env/")
     #model = DDPG.load("demo/no_target_ddpg/test_4711_400k.zip",myenv, tensorboard_log="./DDPG_formation_env/")
-    model = SAC.load("models\cust_sac_avoid_5bot_III/test_75k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_5bot_XXXIII/test_500k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_5bot_XVIIII/test_225k.zip",myenv, tensorboard_log="./sac_car_env/")
+
+    model = SAC.load("models\cust_sac_avoid_5bot_XXXVII/test_175k.zip",myenv, tensorboard_log="./sac_car_env/")
+
+    #best so far
+    # model = SAC.load("models\cust_sac_avoid_5bot_XXXII/test_225k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_5bot_XXXII/test_250k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_5bot_XXXIII/test_450k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_5bot_XXXVI/test_200k.zip",myenv, tensorboard_log="./sac_car_env/")
+
+    # model.load_replay_buffer(
+    # "models\cust_sac_avoid_5bot_XXXII/test_350_buffer.pkl"
+    # )
+
     # train a model
+    # new_lr = 1e-4
+
+    # for param_group in model.actor.optimizer.param_groups:
+    #     param_group["lr"] = new_lr
+
+    # for param_group in model.critic.optimizer.param_groups:
+    #     param_group["lr"] = new_lr
+
+    # model.lr_schedule = lambda _: new_lr
 
     # model.learn(total_steps)
     # model.save(f"models/test_trace_4711/test_trace_4711_300k")
 
-    # training in increments and saving intermediate models
-    # for i in range(1,5):
+    # # training in increments and saving intermediate models
+    # start_steps = 0
+    # for i in range(1,15):
     #     model.learn(total_timesteps=25000, reset_num_timesteps=False)
-    #     model.save(f"models/cust_sac_avoid_5bot_III/test_{i*25}k")
-    # clock = pygame.time.Clock()
+    #     current_steps = start_steps + i * 25
 
-    # Main Loop
+    #     model.save(
+    #         f"models/cust_sac_avoid_5bot_XXXVII/test_{current_steps}k"
+    #     )
+
+        # model.save_replay_buffer(
+        # f"models/cust_sac_avoid_5bot_XXXII/test_{current_steps}_buffer.pkl"
+    # )
+    #     clock = pygame.time.Clock()
+
+    # # Main Loop
     running = True
     # reset env before start
     obs, info = myenv.reset()
@@ -204,14 +236,13 @@ def run_sim():
                 int(myenv.obstacles_radius)
             )
 
-        # robots
         myenv.render(camera_x, camera_y)
         
         # myenv.Tz()  # Removed redundant render call
         # total_steps += 1  # Increment step count
-        # if total_steps % 24000 == 0:
-        #     # print("Training... at step ", total_steps)
-        #     obs, info = myenv.reset()
+        if total_steps % 24000 == 0:
+            # print("Training... at step ", total_steps)
+            obs, info = myenv.reset()
         if terminated:
             obs, _ = myenv.reset()
 

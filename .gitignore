@@ -4,6 +4,8 @@
 # Ignore all CSV files
 *.csv
 
+*.pkl
+
 DDPG_formation_env/
 
 PPO_formation_env/

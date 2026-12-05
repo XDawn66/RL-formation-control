@@ -4,6 +4,8 @@ import pygame
 import numpy as np
 import Formation_control_A as base
 import random
+import csv
+import os
 
 class FormationEnv(gym.Env):
     def __init__(self, screen):
@@ -127,8 +129,7 @@ class FormationEnv(gym.Env):
         self.prev_target_dist = None
         
         # for improvement bonus
-        self.prev_formation_error = None
-        self.prev_tracking_error = None
+        self.prev_lateral_offset = np.zeros(self.num_of_bots)
 
         self.formation_error = 999
         self.tracking_error = None
@@ -144,15 +145,12 @@ class FormationEnv(gym.Env):
         self.warmup_steps = 200          # do not terminate immediately after reset
         self.max_episode_steps = 30000
 
-        # local stable test
-        # eigvals = np.linalg.eigvals(self.L)
-        # lambda_ = 1.5
-        # A_cl = self.A0 + lambda_ * self.B0 @ self.Gamma_1
-        # np.linalg.eigvals(A_cl)
-        
-        # print("Eigenvalues of A_cl:", np.linalg.eigvals(A_cl))
+
+        # for logging
         self.gamma_history = []
         self.formation_error_history = []
+
+        # for stable formation bonus
         self.stable_steps = 0
 
         # for avoidance mode
@@ -162,22 +160,24 @@ class FormationEnv(gym.Env):
 
         self.obstacle_spawned = False
         self.obstacles = []
-        self.obstacles_radius = 15.0
+        self.obstacles_radius = 40
 
         self.obstacle_spawn_count = 0
         self.max_obstacle_spawns = 10
 
         self.last_obstacle_spawn_step = -999999
-        self.obstacle_spawn_cooldown = 12000
+        self.obstacle_spawn_cooldown = 15000
 
-        self.FORMATION_READY_THRESHOLD = 0.1
+        self.FORMATION_READY_THRESHOLD = 0.05
         self.OBSTACLE_SPAWN_DISTANCE = 1500.0
 
 
-        self.avoidance_distance = 300.0
+        self.avoidance_distance = 250.0
+        self.early_avoidance_distance = 350.0 
+        
         self.robot_avoidance_distance = 60.0
 
-        self.robot_sensing_radius = 100.0
+        self.robot_sensing_radius = 150.0
 
         self.nearest_robot_dist = np.full(self.num_of_bots,self.robot_sensing_radius)
 
@@ -187,11 +187,49 @@ class FormationEnv(gym.Env):
         )
 
         # fixed obstacle parameters
-        self.fixed_obstacle_radius = 70.0
+        self.fixed_obstacle_radius = 60.0
         self.fixed_obstacle_offset = 700.0
 
         self.formation_stable_steps = 0
-        self.required_stable_steps = 500
+        self.required_stable_steps = 400
+
+        self.log_file = "dodge_log.csv"
+
+        # if not os.path.exists(self.log_file):
+        #     with open(self.log_file, "w", newline="") as f:
+        #         writer = csv.writer(f)
+        #         writer.writerow([
+        #             "episode",
+        #             "robot_id",
+        #             "obs_dist",
+        #             "lateral_avoid",
+        #             "u_avoid_x",
+        #             "u_avoid_y"
+        #         ])
+
+        self.episode_count = 0
+        self.dodge_started = np.zeros(self.num_of_bots, dtype=bool)
+        self.dodge_start_dist = np.full(self.num_of_bots, np.nan)
+
+        self.episode_count = 0
+        self.log_file = "dodge_log.csv"
+
+        self.detail_log_file = "avoid_detail.csv"
+
+        # if not os.path.exists(self.detail_log_file):
+        #     with open(self.detail_log_file, "w", newline="") as f:
+        #         writer = csv.writer(f)
+        #         writer.writerow([
+        #             "episode",
+        #             "robot_id",
+        #             "obs_dist",
+        #             "avoid_lat",
+        #             "formation_lat",
+        #             "track_lat",
+        #             "total_lat"
+        #         ])
+
+        self.prev_obs_dist = np.full(self.num_of_bots, np.inf)
 
 
     def step(self, actions):
@@ -293,18 +331,57 @@ class FormationEnv(gym.Env):
         for i, robot in enumerate(self.robots):
             r_i = r[2*i:2*i+2].copy()
 
-            AVOID_SCALE = 5.0
+            AVOID_SCALE = 7.0
 
             formation_scale = 1.0
+            tracking_scale = 1.0
 
             u_avoid = np.zeros(2)
 
             obstacle_close = self.nearest_obstacle_dist[i] < self.avoidance_distance
-            robot_close = self.nearest_robot_dist[i] < self.robot_avoidance_distance
 
-            if obstacle_close or robot_close:
-                formation_scale = 0.2
+            if obstacle_close:
+                formation_scale = 0.1
+                tracking_scale = 0.1
                 u_avoid = AVOID_SCALE * avoid_actions[i]
+            
+            elif self.nearest_obstacle_dist[i] < 295.0:
+                formation_scale = 0.6
+                tracking_scale = 0.6
+                u_avoid = np.zeros(2)
+            else:
+                formation_scale = 1
+                tracking_scale = 1
+
+            #deBUG
+            # travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+            # lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
+
+            # avoid_lat = np.dot(u_avoid, lateral_dir)
+            # formation_lat = np.dot(formation_scale * r[2*i:2*i+2], lateral_dir)
+            # track_lat = np.dot(u_track, lateral_dir)
+
+            # total_before_clip = (
+            #     formation_scale * r[2*i:2*i+2]
+            #     + u_avoid
+            #     + u_track
+            # )
+
+            # total_lat = np.dot(total_before_clip, lateral_dir)
+
+            # if obstacle_close:
+            #     with open("avoid_detail.csv", "a", newline="") as f:
+            #         writer = csv.writer(f)
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             self.nearest_obstacle_dist[i],
+            #             avoid_lat,
+            #             formation_lat,
+            #             track_lat,
+            #             total_lat
+            #         ])
+
 
 
             # if obstacle_close:
@@ -314,7 +391,7 @@ class FormationEnv(gym.Env):
 
             r_i = formation_scale * r[2*i:2*i+2].copy()
             r_i += u_avoid
-            r_i += u_track
+            r_i += tracking_scale * u_track
 
             # # avoidance control
             # r_i += u_avoid
@@ -323,6 +400,7 @@ class FormationEnv(gym.Env):
             # r_i += u_track
 
             # final actuator limit
+            r_i_before_clip = r_i.copy()
             r_i = np.clip(r_i, -10.0, 10.0)
 
             dq = (
@@ -332,7 +410,99 @@ class FormationEnv(gym.Env):
 
             robot.state += dq.flatten() * self.dt
                     # print(f"dq for robot {i}: {dq.flatten() * self.dt}")
-                
+            
+            # print(
+            #     f"robot {i}: "
+            #     f"formation={r[2*i:2*i+2]}, "
+            #     f"track={u_track}, "
+            #     f"avoid={u_avoid}, "
+            #     f"obs_dist={self.nearest_obstacle_dist[i]}, "
+            #     f"robot_dist={self.nearest_robot_dist[i]},"
+            #     f"before_clip={r_i_before_clip}, "
+            #     f"after_clip={r_i}, "
+            # )
+
+            obs_dist = self.nearest_obstacle_dist[i]
+            travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+            lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
+
+            lateral_avoid = abs(np.dot(u_avoid, lateral_dir))
+
+            if obs_dist >= self.avoidance_distance:
+                self.dodge_started[i] = False
+
+            if lateral_avoid > 1.0 and not self.dodge_started[i]:
+                self.dodge_started[i] = True
+                self.dodge_start_dist[i] = obs_dist
+
+            #     with open(self.log_file, "a", newline="") as f:
+            #         writer = csv.writer(f)
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             obs_dist,
+            #             lateral_avoid,
+            #             u_avoid[0],
+            #             u_avoid[1]
+            #         ])
+
+            # approaching = obs_dist < self.prev_obs_dist[i]
+
+            # if 75.0 <= obs_dist <= self.avoidance_distance and approaching:
+
+            #     travel_dir = (
+            #         self.FORMATION_VELOCITY
+            #         / np.linalg.norm(self.FORMATION_VELOCITY)
+            #     )
+            #     lateral_dir = np.array([
+            #         -travel_dir[1],
+            #         travel_dir[0]
+            #     ])
+
+            #     avoid_lat = np.dot(u_avoid, lateral_dir)
+
+            #     formation_control = (
+            #         formation_scale * r[2*i:2*i+2]
+            #     )
+            #     formation_lat = np.dot(
+            #         formation_control,
+            #         lateral_dir
+            #     )
+
+            #     track_lat = np.dot(
+            #         u_track,
+            #         lateral_dir
+            #     )
+
+            #     total_control = (
+            #         formation_control
+            #         + u_avoid
+            #         + u_track
+            #     )
+
+            #     total_lat = np.dot(
+            #         total_control,
+            #         lateral_dir
+            #     )
+
+            #     with open(
+            #         "approach_detail.csv",
+            #         "a",
+            #         newline=""
+            #     ) as f:
+
+            #         writer = csv.writer(f)
+
+            #         writer.writerow([
+            #             self.episode_count,
+            #             i,
+            #             obs_dist,
+            #             avoid_lat,
+            #             formation_lat,
+            #             track_lat,
+            #             total_lat
+            #         ])
+            #         self.prev_obs_dist[i] = obs_dist
 
         # r_i += FORMATION_VELOCITY
         # dq = A0 @ self.state.reshape(4, 1) + B0 @ r_i.reshape(2, 1)
@@ -354,20 +524,21 @@ class FormationEnv(gym.Env):
 
 
         reward = self.get_reward()
+
+        raw_reward = reward
+
         reward = float(np.clip(reward, -10.0, 10.0))
+
+        # print(
+        #     f"collisions={self.collision_penalty}, "
+        #     f"raw_reward={raw_reward:.2f}, "
+        #     f"final_reward={reward:.2f}"
+        # )
 
         self.gamma_history.append([g1, g2])
         self.formation_error_history.append(self.formation_error)  
 
         failure = False
-
-        # print(
-        #     f"robot {i}: "
-        #     f"formation={r[2*i:2*i+2]}, "
-        #     f"avoid={u_avoid}, "
-        #     f"obs_dist={self.nearest_obstacle_dist[i]}, "
-        #     f"robot_dist={self.nearest_robot_dist[i]}"
-        # )
 
 
         if self.current_step > self.warmup_steps:
@@ -449,9 +620,6 @@ class FormationEnv(gym.Env):
         
         base_reward = (-w1 * (self.formation_error)**2  - w2 * (self.tracking_error)**2 - w3 * (self.control_effort)**2)    
          
-        self.prev_formation_error = self.formation_error
-        self.prev_tracking_error = self.tracking_error
-
         stable_bonus = np.exp(-4 * self.formation_error)
 
         pos_errors = []
@@ -491,45 +659,67 @@ class FormationEnv(gym.Env):
         collision_distance = self.robot_radius + self.obstacles_radius
 
         # reward for robot to objects
-        for robot in self.robots:
-            robot_pos = robot.state[[0,2]]
+        # direction of formation travel
+        travel_dir = self.FORMATION_VELOCITY / np.linalg.norm(self.FORMATION_VELOCITY)
+        lateral_dir = np.array([-travel_dir[1], travel_dir[0]])
 
-            if len(self.obstacles) > 0 :
-                obstacle_array = np.asanyarray(self.obstacles, dtype=float)
+        k_lat = 0.06
 
-                distance = np.linalg.norm(obstacle_array - robot_pos, axis= 1)
+        # reward for robot to obstacles
+        for i, robot in enumerate(self.robots):
+            robot_pos = robot.state[[0, 2]]
 
-                min_dist = np.min(distance)
+            if len(self.obstacles) > 0:
+                obstacle_array = np.asarray(self.obstacles, dtype=float)
 
+                distances = np.linalg.norm(
+                    obstacle_array - robot_pos,
+                    axis=1
+                )
+
+                nearest_idx = np.argmin(distances)
+                min_dist = distances[nearest_idx]
+
+                nearest_obstacle_pos = obstacle_array[nearest_idx]
+
+                # collision / near obstacle penalty
                 if min_dist < collision_distance:
                     self.collision_penalty += 1.0
 
                 elif min_dist < self.safe_distance:
-                    self.near_obstacle_penalty += (self.safe_distance - min_dist) / self.safe_distance
+                    self.near_obstacle_penalty += (
+                        self.safe_distance - min_dist
+                    ) / self.safe_distance
 
-        # reward for robot to robot
-        for i in range(self.num_of_bots):
-            for j in range(i + 1, self.num_of_bots):
+                # lateral avoidance progress
+                if min_dist < self.avoidance_distance:
 
-                pos_i = self.robots[i].state[[0, 2]]
-                pos_j = self.robots[j].state[[0, 2]]
+                    rel_obs = nearest_obstacle_pos - robot_pos
 
-                dist = np.linalg.norm(pos_i - pos_j)
+                    lateral_offset = abs(
+                        np.dot(rel_obs, lateral_dir)
+                    )
 
-                collision_dist = 2.0 * self.robot_radius
+                    lateral_progress = (
+                        lateral_offset
+                        - self.prev_lateral_offset[i]
+                    )
 
-                if dist < collision_dist:
-                    self.robot_collision_penalty += 0.0
+                    reward += k_lat * lateral_progress
+
+                    self.prev_lateral_offset[i] = lateral_offset
+
+                else:
+                    self.prev_lateral_offset[i] = 0.0
+
+      
 
         reward -= 10.0 * self.collision_penalty
-        reward -= 5.0 * self.robot_collision_penalty
+        # reward -= 5.0 * self.robot_collision_penalty
         reward -= 2.0 * self.near_obstacle_penalty
 
-        # print("reward", reward)
-        # print("collision_penalty", self.collision_penalty)
-        # print("robot_collision_penalty", self.robot_collision_penalty)
-        # print("near_obstacle_penalty", self.near_obstacle_penalty)
-
+        # add reward for commiting to one side
+    
         return reward
     
     def reset(self, seed = None, options = None):
@@ -539,8 +729,8 @@ class FormationEnv(gym.Env):
         self.best_convergence_error = np.inf
         self.divergence_counter = 0
 
-        self.prev_formation_error = None
-        self.prev_tracking_error = None
+        self.prev_lateral_offset[:] = 0.0
+
 
         self.obstacles = []
         self.obstacle_spawned = False
@@ -566,6 +756,15 @@ class FormationEnv(gym.Env):
         self.target = np.array([1040, 640]) 
         obs = self._get_observation()
         info = {}
+
+        # DEBUG
+        self.episode_count += 1
+
+        self.dodge_started[:] = False
+        self.dodge_start_dist[:] = np.nan
+
+        # self.prev_obs_dist[:] = np.inf
+
         return obs, info
 
     def _get_observation(self):

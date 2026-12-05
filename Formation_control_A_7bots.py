@@ -9,7 +9,9 @@ from stable_baselines3 import SAC
 from stable_baselines3 import PPO
 from stable_baselines3 import DDPG
 # Simulation Parameters
-from transformer_extractor import RobotTransformerExtractor
+from transformer_extractor_2 import RobotTransformerExtractor
+
+from custom_sac_policy import PerTokenSACPolicy
 
 hist = {"t": [], "x": [], "y": [], "anchor_x": [], "anchor_y": []}
 # Create a DataFrame to store the history of robot positions
@@ -26,6 +28,10 @@ class Robot:
         self.y_speed = self.state[3]
         self.action = [0,0]
         self.neighbor_indexs = []
+        self.mode = 0  # Default mode for the robot
+
+
+
 
     def get_obs(self, neighbors, desired_states):
         q_all = np.array([r.state for r in neighbors])
@@ -36,16 +42,22 @@ class Robot:
         return error
         
     # Draw the robot as a circle
-    def draw(self, screen):
-        x, y = int(self.state[0]), int(self.state[2])
-        pygame.draw.circle(screen, (0, 255, 0), (x, y), 10)
+    def draw(self, screen, camera_x=0.0, camera_y=0.0):
+        x = int(self.state[0] - camera_x)
+        y = int(self.state[2] - camera_y)
 
+        pygame.draw.circle(
+            screen,
+            (0, 255, 0),
+            (x, y),
+            10
+        )
 
 def world_to_screen(x, y, camera_x, camera_y):
 
     screen_x = x - camera_x
     screen_y = y - camera_y
-    
+
     return int(screen_x), int(screen_y)
 
 def run_sim():
@@ -53,10 +65,10 @@ def run_sim():
     total_steps = 50000
     angle = 0.0  # Initial angle for rotation
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    camera_x = 0.0
+    camera_y = 0.0  
     myenv = env.FormationEnv(screen)
     num_robots = myenv.num_of_bots    # leader_robot = robots[0]
-    camera_x = 0.0
-    camera_y = 0.0
 
     policy_kwargs = dict(
     features_extractor_class=RobotTransformerExtractor,
@@ -64,41 +76,68 @@ def run_sim():
         features_dim=64,
         d_model=64,
         nhead=4,
-        num_layers=2
+        num_layers=2,
+        num_active_robots=myenv.num_of_bots
     ),
     net_arch=[128, 128]
 )
 
 
-    # if you want to train from scratch, use the line below to create a new model. Otherwise, load a pre-trained model with the lines below that.
+#     # if you want to train from scratch, use the line below to create a new model. Otherwise, load a pre-trained model with the lines below that.
+#     model = SAC(
+#     "MlpPolicy",
+#     myenv,
+#     policy_kwargs=policy_kwargs,    # <-- THIS is where you use it
+#     verbose=1,
+#     tensorboard_log="./SAC_formation_env/"
+# )
+
     model = SAC(
-    "MlpPolicy",
+    PerTokenSACPolicy,
     myenv,
-    policy_kwargs=policy_kwargs,    # <-- THIS is where you use it
+    policy_kwargs=policy_kwargs,
     verbose=1,
     tensorboard_log="./SAC_formation_env/"
-)
-
+    )
     # Load a pre-trained model (make sure to adjust the path and filename as needed), only one of the lines below should be uncommented at a time, depending on which model you want to load
 
-    #model = PPO.load("demo/no_target_ppo/test_4711_400k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = SAC.load("models/sac_gamma_5bots_tran_II/test_200k.zip",myenv, tensorboard_log="./sac_car_env/")
-    model = SAC.load("models/sac_gamma_7bots_tran_II/test_50k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = SAC.load("models/sac_gamma_5bots_III/test_250k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = DDPG.load("demo/no_target_ddpg/test_4711_400k.zip",myenv, tensorboard_log="./DDPG_formation_env/")
+ 
+
+    model = SAC.load("models\cust_sac_avoid_7bot_III/test_700k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models\cust_sac_avoid_7bot_I/test_300k.zip",myenv, tensorboard_log="./sac_car_env/")
+
+    #best so far
 
     # train a model
+    # new_lr = 1e-4
+
+    # for param_group in model.actor.optimizer.param_groups:
+    #     param_group["lr"] = new_lr
+
+    # for param_group in model.critic.optimizer.param_groups:
+    #     param_group["lr"] = new_lr
+
+    # model.lr_schedule = lambda _: new_lr
 
     # model.learn(total_steps)
     # model.save(f"models/test_trace_4711/test_trace_4711_300k")
 
-    # training in increments and saving intermediate models
-    # for i in range(1,9):
-    #     model.learn(total_timesteps=25000, reset_num_timesteps=False)
-    #     model.save(f"models/sac_gamma_7bots_tran_II/test_{i*25}k")
-    # clock = pygame.time.Clock()
+    # # training in increments and saving intermediate models
+    # start_steps = 0
+    # for i in range(1,15):
+    #     model.learn(total_timesteps=50000, reset_num_timesteps=False)
+    #     current_steps = start_steps + i * 50
 
-    # Main Loop
+    #     model.save(
+    #         f"models/cust_sac_avoid_7bot_III/test_{current_steps}k"
+    #     )
+
+        # model.save_replay_buffer(
+        # f"models/cust_sac_avoid_5bot_XXXII/test_{current_steps}_buffer.pkl"
+    # )
+    #     clock = pygame.time.Clock()
+
+    # # Main Loop
     running = True
     # reset env before start
     obs, info = myenv.reset()
@@ -122,7 +161,6 @@ def run_sim():
             if event.type == pygame.QUIT:
                 running = False
 
-
         THRESHOLD = 0.0  # tweak as needed
         # pygame.draw.rect(screen, (255, 0, 0), pygame.Rect(myenv.target[0] - 5, myenv.target[1] - 5, 30, 30))
 
@@ -132,8 +170,6 @@ def run_sim():
         # print("action shape:", action.shape)
         obs, reward, terminated, end, info = myenv.step(action)
 
-
-        
         # =========================================
         # CAMERA FOLLOWS ROBOTS
         # =========================================
@@ -188,14 +224,13 @@ def run_sim():
                 int(myenv.obstacles_radius)
             )
 
-        # robots
         myenv.render(camera_x, camera_y)
         
-        # myenv.render()
-        total_steps += 1  # Increment step count
-        # if total_steps % 12000 == 0:
-        #     # print("Training... at step ", total_steps)
-        #     obs, info = myenv.reset()
+        # myenv.Tz()  # Removed redundant render call
+        # total_steps += 1  # Increment step count
+        if total_steps % 48000 == 0:
+            # print("Training... at step ", total_steps)
+            obs, info = myenv.reset()
         if terminated:
             obs, _ = myenv.reset()
 
@@ -241,8 +276,13 @@ if __name__ == "__main__":
 
     # final desired formation points
     final_anchor = np.array([hist["anchor_x"][-1], hist["anchor_y"][-1]])
-    FORMATION_OFFSET = np.array([[0, 50], [25, 75], [75,75], [100,60], [100,40], [25,0], [75,0]])
-
+    FORMATION_OFFSET = np.array([
+    [0, 0],
+    [30, 0],
+    [0, 30],
+    [50, 30],
+    [16, 50]
+])
     for i, offset in enumerate(FORMATION_OFFSET):
         desired_point = final_anchor + offset
         plt.scatter(desired_point[0], desired_point[1], marker="*", s=150, label=f"Desired {i+1}")
