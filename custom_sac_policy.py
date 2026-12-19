@@ -10,16 +10,19 @@ from stable_baselines3.sac.policies import (
 
 from stable_baselines3.common.preprocessing import get_action_dim
 
+from stable_baselines3.common.torch_layers import FlattenExtractor
 
-class PerTokenActor(Actor):
+
+class DecentralizedActor(Actor):
     """
-    SAC actor with two branches:
+    Decentralized SAC actor with shared parameters.
 
-    global pooled Transformer feature
-        -> g1, g2
+    Each robot independently maps its local observation
+    to two obstacle avoidance actions:
 
-    individual Transformer tokens
-        -> [avoid_x, avoid_y] for each robot
+    local_obs_i -> [avoid_x_i, avoid_y_i]
+
+    Formation gains are fixed during execution.
     """
 
     def __init__(
@@ -29,7 +32,6 @@ class PerTokenActor(Actor):
         **kwargs
     ):
         super().__init__(*args, **kwargs)
-
         if self.use_sde:
             raise NotImplementedError(
                 "PerTokenActor currently assumes use_sde=False."
@@ -41,18 +43,12 @@ class PerTokenActor(Actor):
         # Dimensions
         # --------------------------------------------------
 
-        self.token_dim = self.features_extractor.d_model
-
-        last_layer_dim = (
-            self.net_arch[-1]
-            if len(self.net_arch) > 0
-            else self.features_dim
-        )
-
         action_dim = get_action_dim(self.action_space)
 
+        self.local_action_dim = 2
+
         expected_action_dim = (
-            2 + 2 * self.num_active_robots
+            self.local_action_dim * self.num_active_robots
         )
 
         assert action_dim == expected_action_dim, (
@@ -61,23 +57,10 @@ class PerTokenActor(Actor):
             f"but PerTokenActor expects {expected_action_dim}"
         )
 
-        # --------------------------------------------------
-        # GLOBAL branch
-        #
-        # pooled feature
-        # -> SAC MLP
-        # -> g1, g2
-        # --------------------------------------------------
+        del self.latent_pi
+        del self.mu
+        del self.log_std
 
-        self.gain_mu = nn.Linear(
-            last_layer_dim,
-            2
-        )
-
-        self.gain_log_std = nn.Linear(
-            last_layer_dim,
-            2
-        )
 
         # --------------------------------------------------
         # LOCAL branch
@@ -87,128 +70,48 @@ class PerTokenActor(Actor):
         # token_i -> [avoid_x_i, avoid_y_i]
         # --------------------------------------------------
 
-        self.avoid_mu = nn.Linear(
-            self.token_dim,
-            2
+        # local model per robot
+        self.local_action_dim = 2
+        self.local_obs_dim = self.observation_space.shape[-1]
+
+        self.local_encoder = nn.Sequential(
+            nn.Linear(self.local_obs_dim, 64),
+            nn.ReLU(),
+            nn.Linear(64, 64),
+            nn.ReLU()
         )
 
-        self.avoid_log_std = nn.Linear(
-            self.token_dim,
-            2
-        )
+        self.local_mu = nn.Linear(64, self.local_action_dim)
+        self.local_log_std = nn.Linear(64, self.local_action_dim)
 
     def get_action_dist_params(self, obs):
-        """
-        Returns SAC distribution parameters:
 
-        mean_actions:
-            [B, 2 + 2*N]
+        # Select active robot observations
+        # [B, max_robots, 10] -> [B, N, 10]
 
-        log_std:
-            [B, 2 + 2*N]
-        """
-
-        # ==================================================
-        # 1. Transformer tokens
-        # ==================================================
-
-        tokens, active_mask = (
-            self.features_extractor.encode_tokens(obs)
-        )
-
-        # tokens:
-        # [B, max_robots, d_model]
-
-        # ==================================================
-        # 2. Global pooled representation
-        # ==================================================
-
-        global_features = (
-            self.features_extractor.pool_tokens(
-                tokens,
-                active_mask
-            )
-        )
-
-        # global_features:
-        # [B, 64]
-
-        # Existing SAC MLP:
-        # 64 -> 128 -> 128
-        latent_global = self.latent_pi(
-            global_features
-        )
-
-        # ==================================================
-        # 3. GLOBAL gain actions
-        # ==================================================
-
-        gain_mu = self.gain_mu(
-            latent_global
-        )
-
-        gain_log_std = self.gain_log_std(
-            latent_global
-        )
-
-        # [B, 2]
-
-        # ==================================================
-        # 4. PER-ROBOT avoidance actions
-        # ==================================================
-
-        active_tokens = tokens[
+        local_obs = obs[
             :,
             :self.num_active_robots,
             :
         ]
 
-        # Example with 5 robots:
-        # [B, 5, 64]
+        # Shared local encoder
+        # [B, N, 10] -> [B, N, 64]
 
-        avoid_mu = self.avoid_mu(
-            active_tokens
-        )
+        local_features = self.local_encoder(local_obs)
 
-        avoid_log_std = self.avoid_log_std(
-            active_tokens
-        )
+        # [B, N, 64] -> [B, N, 2]
 
-        # [B, 5, 2]
+        mean_actions = self.local_mu(local_features)
+        log_std = self.local_log_std(local_features)
+
+        # Flatten for SB3
+        # [B, N, 2] -> [B, 2*N]
 
         batch_size = obs.shape[0]
 
-        avoid_mu = avoid_mu.reshape(
-            batch_size,
-            -1
-        )
-
-        avoid_log_std = avoid_log_std.reshape(
-            batch_size,
-            -1
-        )
-
-        # [B, 10]
-
-        # ==================================================
-        # 5. Combine global + local actions
-        # ==================================================
-
-        mean_actions = th.cat(
-            [
-                gain_mu,
-                avoid_mu
-            ],
-            dim=1
-        )
-
-        log_std = th.cat(
-            [
-                gain_log_std,
-                avoid_log_std
-            ],
-            dim=1
-        )
+        mean_actions = mean_actions.reshape(batch_size, -1)
+        log_std = log_std.reshape(batch_size, -1)
 
         log_std = th.clamp(
             log_std,
@@ -230,11 +133,13 @@ class PerTokenSACPolicy(SACPolicy):
         features_extractor=None
     ):
 
-        actor_kwargs = (
-            self._update_features_extractor(
-                self.actor_kwargs,
-                features_extractor
-            )
+        local_extractor = FlattenExtractor(
+            self.observation_space
+        )
+
+        actor_kwargs = self._update_features_extractor(
+            self.actor_kwargs,
+            local_extractor
         )
 
         num_active_robots = (
@@ -243,7 +148,7 @@ class PerTokenSACPolicy(SACPolicy):
             ]
         )
 
-        return PerTokenActor(
+        return DecentralizedActor(
             **actor_kwargs,
             num_active_robots=num_active_robots
         ).to(self.device)

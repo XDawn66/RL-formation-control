@@ -5,6 +5,7 @@ from gymnasium import spaces
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
 
+
 class RobotTransformerExtractor(BaseFeaturesExtractor):
 
     def __init__(

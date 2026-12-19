@@ -15,7 +15,10 @@ def make_ring_adjacency(n):
 
     return A
 
-def make_circle_offsets(n, radius=60):
+def make_circle_offsets(n, spacing=30.0):
+
+    radius = spacing / (2.0 * np.sin(np.pi / n))
+
     theta = np.linspace(
         0,
         2 * np.pi,
@@ -29,16 +32,29 @@ def make_circle_offsets(n, radius=60):
     ])
 
 class FormationEnv(gym.Env):
-    def __init__(self, screen):
+    def __init__(
+        self,
+        screen,
+        num_robots=10,
+        fixed_gains=(0.96896386, 0.95509970),
+        enable_obstacles=False
+    ):
+        super().__init__()
+
+        self.fixed_g1 = float(fixed_gains[0])
+        self.fixed_g2 = float(fixed_gains[1])
+        self.enable_obstacles = enable_obstacles
+
+
         self.WIDTH = 1980
         self.HEIGHT = 1080
         self.screen = screen
         self.dt = 0.005
 
         self.robots = []
-        self.num_of_bots = 10
+        self.num_of_bots = num_robots
 
-        self.max_robots = 20
+        self.max_robots = max(20, num_robots)
         self.robot_feature_dim = 4
         
         # self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(2* self.num_of_bots,), dtype=np.float32)
@@ -137,7 +153,15 @@ class FormationEnv(gym.Env):
         #     [-50.0, -30.0,  0.0,  0.0], #gain control feedback for x-driection
         #     [  0.0,  0.0, -50.0, -30.0] #gain control feedback for y-driection
         # ]
-        self.Gamma_1 = None
+        self.Gamma_1 = np.array([
+            [-self.fixed_g1, -self.fixed_g2, 0.0, 0.0],
+            [0.0, 0.0, -self.fixed_g1, -self.fixed_g2]
+        ])
+
+        self.Gamma = np.kron(
+            np.eye(self.num_of_bots),
+            self.Gamma_1
+)
         # shape (2×4), controls x and y
 
         #self.Gamma = np.kron(np.eye(self.num_of_bots), self.Gamma_1)  # shape (6×12)
@@ -216,30 +240,15 @@ class FormationEnv(gym.Env):
         Kp_track = 0.3
         Kd_track = 0.5
 
-        u_track = (
-            Kp_track * (self.formation_anchor - self.robot_center)
-            + Kd_track * (self.FORMATION_VELOCITY - center_vel)
-        )
-
         for i in range(self.num_of_bots):
             # it will be [dx,dy] from [dx1, dy1, dx2, dy2, dx3, dy3]
             # self.robots[i].action = actions[2*i : 2*i+2]
             self.robots[i].action = actions
         # print(f"Robot actions:")
         # print(actions.reshape(3, 2))
-
-        raw_g1, raw_g2 = actions
-
-        g1 = 1.0 * (raw_g1 + 1.0) / 2.0
-        g2 = 1.0 * (raw_g2 + 1.0) / 2.0
-   
-
-        self.Gamma_1 = np.array([
-            [-g1, -g2,  0.0,  0.0], #gain control feedback for x-driection
-            [ 0.0,  0.0, -g1, -g2] #gain control feedback for y-driection
-        ])
-
-        
+        g1 = self.fixed_g1
+        g2 = self.fixed_g2
+                
         # self.Gamma_1 = np.array([
         #     [-0.043, -0.0158,  0.0,  0.0], #gain control feedback for x-driection
         #     [ 0.0,  0.0, -0.043, -0.0158] #gain control feedback for y-driection
@@ -286,6 +295,17 @@ class FormationEnv(gym.Env):
         
         for i, robot in enumerate(self.robots):
                 r_i = r[2*i:2*i+2].copy()
+
+                own_pos = robot.state[[0, 2]]
+                own_vel = robot.state[[1, 3]]
+
+                desired_pos = self.desired_states[i][[0, 2]]
+                desired_vel = self.desired_states[i][[1, 3]]
+
+                u_track = (
+                    Kp_track * (desired_pos - own_pos)
+                    + Kd_track * (desired_vel - own_vel)
+                )
     
                 if robot.mode == 1:
     

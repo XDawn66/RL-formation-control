@@ -10,6 +10,8 @@ from stable_baselines3 import PPO
 from stable_baselines3 import DDPG
 # Simulation Parameters
 from transformer_extractor_2 import RobotTransformerExtractor
+from stable_baselines3.common.torch_layers import FlattenExtractor
+
 
 from custom_sac_policy import PerTokenSACPolicy
 
@@ -53,12 +55,20 @@ class Robot:
             10
         )
 
+
+class GlobalFlattenExtractor(FlattenExtractor):
+
+    def __init__(self, observation_space, num_active_robots):
+        super().__init__(observation_space)
+
+        
 def world_to_screen(x, y, camera_x, camera_y):
 
     screen_x = x - camera_x
     screen_y = y - camera_y
 
     return int(screen_x), int(screen_y)
+
 
 def run_sim():
     pygame.init()
@@ -67,9 +77,16 @@ def run_sim():
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     camera_x = 0.0
     camera_y = 0.0  
-    myenv = env.FormationEnv(screen)
+    myenv = env.FormationEnv(
+        screen,
+        fixed_gains=(0.96896386, 0.95509970),
+        enable_obstacles=True,
+        learn_gains=False,
+        num_robots=5
+    )
     num_robots = myenv.num_of_bots    # leader_robot = robots[0]
 
+# transformer critic
     policy_kwargs = dict(
     features_extractor_class=RobotTransformerExtractor,
     features_extractor_kwargs=dict(
@@ -82,9 +99,23 @@ def run_sim():
     net_arch=[128, 128]
 )
 
+#MLP cretic
+#     policy_kwargs = dict(
+#     features_extractor_class=GlobalFlattenExtractor,
+
+#     features_extractor_kwargs=dict(
+#         num_active_robots=myenv.num_of_bots
+#     ),
+
+#     net_arch=[128, 128],
+#     share_features_extractor=False
+# )
+
+
 
 #     # if you want to train from scratch, use the line below to create a new model. Otherwise, load a pre-trained model with the lines below that.
-#     model = SAC(
+    # for learning gain (stage1)
+    # model = SAC(
 #     "MlpPolicy",
 #     myenv,
 #     policy_kwargs=policy_kwargs,    # <-- THIS is where you use it
@@ -92,6 +123,7 @@ def run_sim():
 #     tensorboard_log="./SAC_formation_env/"
 # )
 
+    # for avoidance learnings (stage2)
     model = SAC(
     PerTokenSACPolicy,
     myenv,
@@ -108,16 +140,16 @@ def run_sim():
     #model = SAC.load("models\cust_sac_avoid_5bot_XXXIII/test_500k.zip",myenv, tensorboard_log="./sac_car_env/")
     #model = SAC.load("models\cust_sac_avoid_5bot_XVIIII/test_225k.zip",myenv, tensorboard_log="./sac_car_env/")
 
-    model = SAC.load("models\cust_sac_avoid_5bot_XXXVII/test_175k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models/ctde_tran_critic_5bot_inner_I/test_100k.zip",myenv, tensorboard_log="./sac_car_env/")
 
-    #best so far
-    # model = SAC.load("models\cust_sac_avoid_5bot_XXXII/test_225k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = SAC.load("models\cust_sac_avoid_5bot_XXXII/test_250k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = SAC.load("models\cust_sac_avoid_5bot_XXXIII/test_450k.zip",myenv, tensorboard_log="./sac_car_env/")
-    #model = SAC.load("models\cust_sac_avoid_5bot_XXXVI/test_200k.zip",myenv, tensorboard_log="./sac_car_env/")
+    #model = SAC.load("models/cust_sac_avoid_15bot_avoid_I/test_350k",myenv, tensorboard_log="./sac_car_env/")
+
+    #model = SAC.load("models/cust_sac_avoid_20bot_avoid_I/test_350k",myenv, tensorboard_log="./sac_car_env/")
+
+    model = SAC.load("models/ctde_tran_critic_5bot_inner_III/test_400k.zip",myenv, tensorboard_log="./sac_car_env/")
 
     # model.load_replay_buffer(
-    # "models\cust_sac_avoid_5bot_XXXII/test_350_buffer.pkl"
+    # "models\cust_sac_avoid_5bot_XXXII/test_350_buffer.pkl"#
     # )
 
     # train a model
@@ -136,18 +168,18 @@ def run_sim():
 
     # # training in increments and saving intermediate models
     # start_steps = 0
-    # for i in range(1,15):
+    # for i in range(1,20):
     #     model.learn(total_timesteps=25000, reset_num_timesteps=False)
     #     current_steps = start_steps + i * 25
 
     #     model.save(
-    #         f"models/cust_sac_avoid_5bot_XXXVII/test_{current_steps}k"
+    #         f"models/ctde_tran_critic_5bot_inner_III/test_{current_steps}k"
     #     )
 
         # model.save_replay_buffer(
         # f"models/cust_sac_avoid_5bot_XXXII/test_{current_steps}_buffer.pkl"
     # )
-    #     clock = pygame.time.Clock()
+        # clock = pygame.time.Clock()
 
     # # Main Loop
     running = True
@@ -238,7 +270,6 @@ def run_sim():
 
         myenv.render(camera_x, camera_y)
         
-        # myenv.Tz()  # Removed redundant render call
         # total_steps += 1  # Increment step count
         if total_steps % 24000 == 0:
             # print("Training... at step ", total_steps)
@@ -254,6 +285,27 @@ def run_sim():
         myenv.formation_error_history,
         dtype=float
     )
+
+    if len(gamma_history) > 0:
+
+        stable_mask = formation_error_history < 0.05
+
+        if np.any(stable_mask):
+
+            stable_gains = gamma_history[stable_mask]
+
+            mean_gains = np.mean(stable_gains, axis=0)
+            median_gains = np.median(stable_gains, axis=0)
+            std_gains = np.std(stable_gains, axis=0)
+
+            print("Mean gains:", mean_gains)
+            print("Median gains:", median_gains)
+            print("Gain standard deviation:", std_gains)
+
+        print(
+            "Overall median gains:",
+            np.median(gamma_history, axis=0)
+        )
 
     myenv.close()
 
